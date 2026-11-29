@@ -1,6 +1,7 @@
 import os
 import hmac
 from common.log import get_logger, debug, error
+from common.exceptions import InvalidInputError
 import json
 from common.auth import auth, auth_user
 
@@ -188,7 +189,12 @@ def get_npo(npo_id):
 @bp.route("/npo/submit-application", methods=["POST"])
 def submit_npo_application():
     logger.info("POST /npo/submit-application called")
-    return vars(save_npo_application(request.get_json()))
+    try:
+        return vars(save_npo_application(request.get_json()))
+    except InvalidInputError as ex:
+        # Bad input (e.g. a missing or unknown state) is the caller's fault,
+        # not a server error — answer 400 so the form can show the message.
+        return {"message": str(ex)}, 400
 
 @bp.route("/npo/applications", methods=["GET"])
 @auth.require_user
