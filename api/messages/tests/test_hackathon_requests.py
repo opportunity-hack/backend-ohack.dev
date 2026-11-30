@@ -13,6 +13,7 @@ from services.hackathons_service import (
     get_hackathon_request_by_id,
     create_hackathon,
     update_hackathon_request,
+    send_hackathon_request_email,
     _render_request_summary_html,
 )
 
@@ -412,8 +413,8 @@ FRONTEND_FORM_KEYS = [
     "expectedHackathonDate", "preferredDate", "alternateDate", "location", "eventFormat",
     "hasNonprofitList", "nonprofitDetails", "hasWorkedWithNonprofitsBefore",
     "nonprofitSource", "preferredNonprofitLocation", "specificRegion",
-    "responsibilities", "budget", "donationPercentage", "additionalInfo",
-    "agreeToContact", "agreeToTimeline",
+    "responsibilities", "budget", "hasCollegeFunding", "donationPercentage",
+    "additionalInfo", "agreeToContact", "agreeToTimeline",
 ]
 
 
@@ -519,3 +520,38 @@ class TestPublicGetAndCreate:
         import uuid
         result = create_hackathon({"companyName": "A"})
         assert uuid.UUID(hex=result["id"]).version == 4
+
+
+class TestSendHackathonRequestEmail:
+    """The confirmation email gives the requester something useful to do
+    while waiting for the call — the Runbook, the judging rubric, Slack."""
+
+    @patch("services.hackathons_service.resend")
+    def test_while_you_wait_section_links_the_runbook_rubric_and_slack(
+        self, mock_resend
+    ):
+        assert send_hackathon_request_email(
+            "Alice", "alice@example.edu", "req123"
+        ) is True
+        mock_resend.Emails.send.assert_called_once()
+        params = mock_resend.Emails.SendParams.call_args[0][0]
+        html = params["html"]
+        assert "While you wait:" in html
+        assert (
+            "https://opportunity-hack.github.io/Runbook/docs/Runbook/pre-work/"
+            in html
+        )
+        assert "/about/judges" in html
+        assert "#judging-criteria" in html
+        assert "https://ohack.dev/signup" in html
+        assert "/hack/request/req123" in html
+
+    @patch("services.hackathons_service.resend")
+    def test_summary_shows_college_funding_answer(self, mock_resend):
+        send_hackathon_request_email(
+            "Alice", "alice@example.edu", "req123",
+            request_data={"companyName": "SoDA", "hasCollegeFunding": "unsure"},
+        )
+        html = mock_resend.Emails.SendParams.call_args[0][0]["html"]
+        assert "College or department funding" in html
+        assert "Not sure" in html
