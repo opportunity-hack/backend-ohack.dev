@@ -111,6 +111,15 @@ def test_unknown_state_is_rejected(db, _patched):
     assert _stored_docs(db) == []
 
 
+def test_bad_state_is_rejected_before_recaptcha_is_spent(db, _patched):
+    import services.nonprofits_service as svc
+
+    with pytest.raises(InvalidInputError, match="State is required"):
+        save_npo_application(_valid_payload(state="Narnia"))
+
+    svc.requests.post.assert_not_called()
+
+
 def test_slack_notification_includes_state(db, _patched):
     import services.nonprofits_service as svc
 

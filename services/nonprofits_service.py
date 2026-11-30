@@ -495,6 +495,15 @@ def save_npo_application(json):
     db = _get_db()
     logger.debug("NPO Application Save")
 
+    # Check the state before spending a reCAPTCHA verification on a request
+    # we would reject anyway.
+    state = (json.get("state") or "").strip()
+    if state not in US_STATE_OPTIONS:
+        raise InvalidInputError(
+            "State is required. Select the US state you live in, "
+            "or Outside the United States."
+        )
+
     token = json["token"]
     recaptcha_response = requests.post(
         f"https://www.google.com/recaptcha/api/siteverify?secret={google_recaptcha_key}&response={token}")
@@ -513,12 +522,6 @@ def save_npo_application(json):
     organization = json["organization"]
     idea = json["idea"]
     isNonProfit = json["isNonProfit"]
-    state = (json.get("state") or "").strip()
-    if state not in US_STATE_OPTIONS:
-        raise InvalidInputError(
-            "State is required. Select the US state you live in, "
-            "or Outside the United States."
-        )
 
     collection = db.collection('project_applications')
 
