@@ -170,3 +170,36 @@ def test_markup_escapes_and_routes_cjk():
     assert 'name="STSong-Light"' in lp._markup("王小明")
     assert 'name="HeiseiMin-W3"' in lp._markup("山田 はなこ")
     assert 'name="HYSMyeongJo-Medium"' in lp._markup("김민준")
+
+
+# ---- header label never leaves the page (Nov 2026) ---------------------------
+
+HEADER_MAX_W = 264.6  # the room right of the logo on a Letter page
+
+
+@pytest.mark.parametrize("label", [
+    "FALL 2026 | TEMPE, ARIZONA",
+    "FALL 2026 | ENGINEERING CENTER G WING 501 E TYLER MALL TEMPE, ARIZONA",
+    "FALL 2026 | " + "VERY LONG CITY NAME " * 8 + ", ARIZONA",
+    "X" * 200,
+])
+def test_header_lines_fit(label):
+    size, lines = lp.header_lines(label, HEADER_MAX_W)
+    assert size >= lp.HEADER_MIN_SIZE
+    assert 1 <= len(lines) <= 2
+    for text, width in lines:
+        assert text
+        assert width <= HEADER_MAX_W
+
+
+def test_short_header_stays_one_full_size_line():
+    size, lines = lp.header_lines("FALL 2026 | TEMPE, ARIZONA", HEADER_MAX_W)
+    assert size == lp.HEADER_SIZE
+    assert [t for t, _ in lines] == ["FALL 2026 | TEMPE, ARIZONA"]
+
+
+def test_long_header_wraps_at_separator():
+    _, lines = lp.header_lines(
+        "FALL 2026 | ENGINEERING CENTER G WING 501 E TYLER MALL TEMPE, ARIZONA",
+        HEADER_MAX_W)
+    assert lines[0][0] == "FALL 2026"

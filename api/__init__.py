@@ -84,6 +84,31 @@ logging.config.dictConfig(dict_config)
 
 print("Starting Flask")
 
+# Response types the after_request hook must not relabel as JSON.
+BINARY_MIMETYPES = frozenset({"application/pdf"})
+
+
+def add_headers(response):
+    client_origin_url = safe_get_env_var("CLIENT_ORIGIN_URL")
+    if "," in client_origin_url:
+        client_origin_url = client_origin_url.split(",")
+
+    if client_origin_url == "*":
+        logger.debug(
+            "Using wildcard for Access-Control-Allow-Origin - pretty dangerous, just for development purposes only")
+        response.headers['Access-Control-Allow-Origin'] = "*"
+
+    response.headers['X-XSS-Protection'] = '0'
+    response.headers['Cache-Control'] = 'no-store, max-age=0, must-revalidate'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    # Binary responses (letter PDFs) keep their own type; with nosniff a
+    # PDF labelled JSON renders as raw text in the browser.
+    if response.mimetype not in BINARY_MIMETYPES:
+        response.headers['Content-Type'] = 'application/json; charset=utf-8'
+    response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+    return response
+
 
 def create_app():
     ##########################################
@@ -125,24 +150,7 @@ def create_app():
         x_content_type_options=True
     )
 
-    @app.after_request
-    def add_headers(response):
-        client_origin_url = safe_get_env_var("CLIENT_ORIGIN_URL")                
-        if "," in client_origin_url:
-            client_origin_url = client_origin_url.split(",")
-
-        if client_origin_url == "*":
-            logger.debug(
-                "Using wildcard for Access-Control-Allow-Origin - pretty dangerous, just for development purposes only")
-            response.headers['Access-Control-Allow-Origin'] = "*"
-
-        response.headers['X-XSS-Protection'] = '0'
-        response.headers['Cache-Control'] = 'no-store, max-age=0, must-revalidate'
-        response.headers['Pragma'] = 'no-cache'
-        response.headers['Expires'] = '0'
-        response.headers['Content-Type'] = 'application/json; charset=utf-8'
-        response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
-        return response
+    app.after_request(add_headers)
 
     ##########################################
     # CORS
