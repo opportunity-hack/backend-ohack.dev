@@ -97,6 +97,13 @@ _STATE_NAMES = {v.lower(): v for v in US_STATES.values()}
 _VIRTUAL_RE = re.compile(r"\b(virtual|online|remote|global)\b", re.IGNORECASE)
 _ZIP_RE = re.compile(r"\s+\d{5}(?:-\d{4})?$")
 _SEASON_RE = re.compile(r"\b(spring|summer|fall|autumn|winter)\b", re.IGNORECASE)
+MAX_CITY_WORDS = 4
+_STREET_SUFFIXES = frozenset({
+    "st", "street", "ave", "avenue", "rd", "road", "blvd", "boulevard", "dr",
+    "drive", "ln", "lane", "way", "mall", "pkwy", "parkway", "ct", "court",
+    "pl", "place", "hwy", "highway", "cir", "circle", "ter", "terrace", "trl",
+    "trail", "sq", "square", "plaza", "loop",
+})
 
 
 def _state_name(token: str) -> Optional[str]:
@@ -106,6 +113,28 @@ def _state_name(token: str) -> Optional[str]:
     return _STATE_NAMES.get(token.lower())
 
 
+def _split_street_city(segment: str):
+    """"Engineering Center G Wing 501 E Tyler Mall Tempe" (no comma before the
+    city) -> ("Engineering Center G Wing 501 E Tyler Mall", "Tempe").
+
+    Only when the segment holds a street number: the city is the words after
+    the last street-type word. Returns (None, None) when the city can't be
+    read; (None, segment) when the segment doesn't look like an address."""
+    words = segment.split()
+    if not any(ch.isdigit() for ch in segment):
+        if len(words) > MAX_CITY_WORDS:
+            return None, None
+        return None, segment
+    for i in range(len(words) - 1, -1, -1):
+        if words[i].rstrip(".").lower() in _STREET_SUFFIXES:
+            city = words[i + 1:]
+            if 0 < len(city) <= MAX_CITY_WORDS and not any(
+                    ch.isdigit() for ch in "".join(city)):
+                return " ".join(words[:i + 1]), " ".join(city)
+            break
+    return None, None
+
+
 def parse_location(location: Optional[str]) -> Dict[str, Optional[str]]:
     """Split the hackathon doc's free-text `location` into
     {venue, city_state, virtual}.
@@ -113,6 +142,9 @@ def parse_location(location: Optional[str]) -> Dict[str, Optional[str]]:
     "Tempe, AZ"                          -> city_state "Tempe, Arizona"
     "ASU Tempe, 501 E Tyler Mall, Tempe, AZ 85281"
                                          -> venue "ASU Tempe, 501 E Tyler Mall"
+    "Engineering Center G Wing 501 E Tyler Mall Tempe, Arizona"
+                                         -> venue "Engineering Center G Wing
+                                            501 E Tyler Mall", city "Tempe"
     "Global" / "ASU - Virtual"           -> virtual True
     Anything we can't read as "<city>, <US state>" yields city_state None —
     the letter then omits that phrase rather than guess."""
@@ -123,10 +155,12 @@ def parse_location(location: Optional[str]) -> Dict[str, Optional[str]]:
     parts = [p.strip() for p in text.split(",") if p.strip()]
     if len(parts) >= 2:
         state = _state_name(parts[-1])
-        if state:
-            out["city_state"] = f"{parts[-2]}, {state}"
-            if len(parts) > 2:
-                out["venue"] = ", ".join(parts[:-2])
+        street, city = _split_street_city(parts[-2]) if state else (None, None)
+        if city:
+            out["city_state"] = f"{city}, {state}"
+            venue_parts = parts[:-2] + ([street] if street else [])
+            if venue_parts:
+                out["venue"] = ", ".join(venue_parts)
     if out["city_state"] is None and _VIRTUAL_RE.search(text) and "&" not in text:
         out["virtual"] = True
     return out
