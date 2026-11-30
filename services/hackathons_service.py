@@ -968,6 +968,7 @@ _REQUEST_SUMMARY_FIELDS = [
     ("nonprofitSource", "Nonprofit sources"),
     ("preferredNonprofitLocation", "Preferred nonprofit location"),
     ("specificRegion", "Specific region"),
+    ("hasCollegeFunding", "College or department funding"),
     ("budget", "Budget"),
     ("donationPercentage", "Donation percentage"),
     ("additionalInfo", "Additional information"),
@@ -1037,6 +1038,9 @@ def _humanize_request_value(key, value, request_data):
         "preferredNonprofitLocation",
     ):
         return value.replace("-", " ").title()
+    if key == "hasCollegeFunding":
+        # University hosts only — e.g. Dean's Funding at ASU's Fulton Schools.
+        return {"yes": "Yes", "no": "No", "unsure": "Not sure"}.get(value, str(value))
     return str(value)
 
 
@@ -1103,6 +1107,27 @@ def send_hackathon_request_email(contact_name, contact_email, request_id, reques
     base_url = os.getenv("FRONTEND_URL", "https://www.ohack.dev")
     edit_link = f"{base_url}/hack/request/{request_id}"
     submission_summary_html = _render_request_summary_html(request_data)
+    runbook_link = add_utm(
+        "https://opportunity-hack.github.io/Runbook/docs/Runbook/pre-work/",
+        medium="email",
+        campaign="hackathon_request",
+        content=image_utm_content,
+    )
+    rubric_link = (
+        add_utm(
+            f"{base_url}/about/judges",
+            medium="email",
+            campaign="hackathon_request",
+            content=image_utm_content,
+        )
+        + "#judging-criteria"
+    )
+    slack_link = add_utm(
+        "https://ohack.dev/signup",
+        medium="email",
+        campaign="hackathon_request",
+        content=image_utm_content,
+    )
 
     html_content = f"""
     <!DOCTYPE html>
@@ -1128,6 +1153,15 @@ def send_hackathon_request_email(contact_name, contact_email, request_id, reques
                 <li>We'll schedule a call to discuss your goals and requirements</li>
                 <li>Together, we'll create a customized hackathon plan for your community</li>
             </ol>
+        </div>
+
+        <div style="background-color: #fff8e6; padding: 15px; border-radius: 5px; margin: 20px 0;">
+            <h2 style="color: #0088FE; margin-top: 0;">While you wait:</h2>
+            <ul style="margin-bottom: 0;">
+                <li>Read the <a href="{runbook_link}" style="color: #0088FE; font-weight: bold;">host playbook</a> to see what running one actually takes</li>
+                <li>Check the <a href="{rubric_link}" style="color: #0088FE; font-weight: bold;">judging rubric</a> your teams will be scored on</li>
+                <li>Join the <a href="{slack_link}" style="color: #0088FE; font-weight: bold;">Slack community</a> to meet other organizers</li>
+            </ul>
         </div>
 
         {submission_summary_html}
@@ -1227,8 +1261,8 @@ HACKATHON_REQUEST_EDITABLE_FIELDS = frozenset({
     "expectedHackathonDate", "preferredDate", "alternateDate", "location", "eventFormat",
     "hasNonprofitList", "nonprofitDetails", "hasWorkedWithNonprofitsBefore",
     "nonprofitSource", "preferredNonprofitLocation", "specificRegion",
-    "responsibilities", "budget", "donationPercentage", "additionalInfo",
-    "agreeToContact", "agreeToTimeline",
+    "responsibilities", "budget", "hasCollegeFunding", "donationPercentage",
+    "additionalInfo", "agreeToContact", "agreeToTimeline",
 })
 
 
