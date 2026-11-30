@@ -288,14 +288,54 @@ def _styles():
     }
 
 
-def _fit_text(c, text: str, font: str, size: float, space: float, max_w: float):
-    """Shrink letter-spaced caps until they fit `max_w`."""
-    while size > 5:
-        width = pdfmetrics.stringWidth(text, font, size) + space * max(len(text) - 1, 0)
-        if width <= max_w:
-            return size, width
-        size -= 0.25
-    return size, pdfmetrics.stringWidth(text, font, size)
+def _spaced_width(text: str, font: str, size: float, space: float) -> float:
+    # setCharSpace adds `space` after every glyph, the last one included.
+    return pdfmetrics.stringWidth(text, font, size) + space * len(text)
+
+
+def _fit_text(c, text: str, font: str, size: float, space: float, max_w: float,
+              min_size: float = 5):
+    """Shrink letter-spaced caps until they fit `max_w`. Returns (size, width)
+    — the width is the real drawn width even when it doesn't fit at
+    `min_size`, so a right-aligned caller can tell."""
+    while size > min_size and _spaced_width(text, font, size, space) > max_w:
+        size = max(min_size, size - 0.25)
+    return size, _spaced_width(text, font, size, space)
+
+
+def _ellipsize(text: str, font: str, size: float, space: float, max_w: float) -> str:
+    if _spaced_width(text, font, size, space) <= max_w:
+        return text
+    words = text.split()
+    while len(words) > 1:
+        words.pop()
+        candidate = " ".join(words).rstrip(" ,|") + "…"
+        if _spaced_width(candidate, font, size, space) <= max_w:
+            return candidate
+    while text and _spaced_width(text + "…", font, size, space) > max_w:
+        text = text[:-1]
+    return text + "…"
+
+
+HEADER_SIZE = 8.5
+HEADER_MIN_SIZE = 6.5
+HEADER_SPACE = 1.1
+
+
+def header_lines(label: str, max_w: float):
+    """Fit the right-aligned header label in `max_w`: one line, shrinking to
+    HEADER_MIN_SIZE; else two lines split at " | "; else ellipsized. Returns
+    (size, [(text, width)]) with every width <= max_w."""
+    font, space = SANS_BOLD, HEADER_SPACE
+    size, width = _fit_text(None, label, font, HEADER_SIZE, space, max_w, HEADER_MIN_SIZE)
+    if width <= max_w:
+        return size, [(label, width)]
+    head, sep, tail = label.partition(" | ")
+    lines = [head, tail] if sep else [label]
+    size = min(_fit_text(None, ln, font, HEADER_SIZE, space, max_w, HEADER_MIN_SIZE)[0]
+               for ln in lines)
+    lines = [_ellipsize(ln, font, size, space, max_w) for ln in lines]
+    return size, [(ln, _spaced_width(ln, font, size, space)) for ln in lines]
 
 
 def _draw_spaced(c, x: float, y: float, text: str, font: str, size: float, space: float):
@@ -315,11 +355,16 @@ def _page_decor(header_label: Optional[str], preview: bool):
         c.drawImage(LOGO_PATH, MARGIN_X, HEADER_RULE_Y + 0.16 * inch, width=logo_w,
                     height=logo_h, mask="auto")
         if header_label:
-            size, width = _fit_text(c, header_label, SANS_BOLD, 8.5, 1.1,
-                                    PAGE_W - 2 * MARGIN_X - logo_w - 0.2 * inch)
+            size, lines = header_lines(header_label,
+                                       PAGE_W - 2 * MARGIN_X - logo_w - 0.2 * inch)
             c.setFillColor(NAVY)
-            _draw_spaced(c, PAGE_W - MARGIN_X - width, HEADER_RULE_Y + 0.26 * inch,
-                         header_label, SANS_BOLD, size, 1.1)
+            leading = size * 1.45
+            # Bottom line sits where the single line always did.
+            y = HEADER_RULE_Y + 0.26 * inch + leading * (len(lines) - 1)
+            for text, width in lines:
+                _draw_spaced(c, PAGE_W - MARGIN_X - width, y, text, SANS_BOLD, size,
+                             HEADER_SPACE)
+                y -= leading
         c.setStrokeColor(NAVY)
         c.setLineWidth(1.4)
         c.line(MARGIN_X, HEADER_RULE_Y, PAGE_W - MARGIN_X, HEADER_RULE_Y)

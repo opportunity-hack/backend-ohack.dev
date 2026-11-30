@@ -271,6 +271,18 @@ def test_event_context_reads_teams_and_members(monkeypatch):
     ("ASU - Virtual", {"venue": None, "city_state": None, "virtual": True}),
     ("Arizona & Global", {"venue": None, "city_state": None, "virtual": False}),
     ("ASU Tempe", {"venue": None, "city_state": None, "virtual": False}),
+    # No comma between the street and the city (fall-2026 event doc).
+    ("Engineering Center G Wing 501 E Tyler Mall Tempe, Arizona",
+     {"venue": "Engineering Center G Wing 501 E Tyler Mall",
+      "city_state": "Tempe, Arizona", "virtual": False}),
+    ("ASU, 123 N Main St. San Jose, CA 95112",
+     {"venue": "ASU, 123 N Main St.", "city_state": "San Jose, California",
+      "virtual": False}),
+    # An address we can't split, or a "city" that is really a sentence: omit.
+    ("501 E Tyler Mall Suite 200, Arizona",
+     {"venue": None, "city_state": None, "virtual": False}),
+    ("The big building next to the library downtown, Arizona",
+     {"venue": None, "city_state": None, "virtual": False}),
     ("", {"venue": None, "city_state": None, "virtual": False}),
 ])
 def test_parse_location(location, expected):
