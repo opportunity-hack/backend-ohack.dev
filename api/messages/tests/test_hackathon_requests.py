@@ -413,8 +413,8 @@ FRONTEND_FORM_KEYS = [
     "expectedHackathonDate", "preferredDate", "alternateDate", "location", "eventFormat",
     "hasNonprofitList", "nonprofitDetails", "hasWorkedWithNonprofitsBefore",
     "nonprofitSource", "preferredNonprofitLocation", "specificRegion",
-    "responsibilities", "budget", "donationPercentage", "additionalInfo",
-    "agreeToContact", "agreeToTimeline",
+    "responsibilities", "budget", "hasCollegeFunding", "donationPercentage",
+    "additionalInfo", "agreeToContact", "agreeToTimeline",
 ]
 
 
@@ -545,3 +545,13 @@ class TestSendHackathonRequestEmail:
         assert "#judging-criteria" in html
         assert "https://ohack.dev/signup" in html
         assert "/hack/request/req123" in html
+
+    @patch("services.hackathons_service.resend")
+    def test_summary_shows_college_funding_answer(self, mock_resend):
+        send_hackathon_request_email(
+            "Alice", "alice@example.edu", "req123",
+            request_data={"companyName": "SoDA", "hasCollegeFunding": "unsure"},
+        )
+        html = mock_resend.Emails.SendParams.call_args[0][0]["html"]
+        assert "College or department funding" in html
+        assert "Not sure" in html

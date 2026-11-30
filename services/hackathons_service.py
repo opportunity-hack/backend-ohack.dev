@@ -968,6 +968,7 @@ _REQUEST_SUMMARY_FIELDS = [
     ("nonprofitSource", "Nonprofit sources"),
     ("preferredNonprofitLocation", "Preferred nonprofit location"),
     ("specificRegion", "Specific region"),
+    ("hasCollegeFunding", "College or department funding"),
     ("budget", "Budget"),
     ("donationPercentage", "Donation percentage"),
     ("additionalInfo", "Additional information"),
@@ -1037,6 +1038,9 @@ def _humanize_request_value(key, value, request_data):
         "preferredNonprofitLocation",
     ):
         return value.replace("-", " ").title()
+    if key == "hasCollegeFunding":
+        # University hosts only — e.g. Dean's Funding at ASU's Fulton Schools.
+        return {"yes": "Yes", "no": "No", "unsure": "Not sure"}.get(value, str(value))
     return str(value)
 
 
@@ -1257,8 +1261,8 @@ HACKATHON_REQUEST_EDITABLE_FIELDS = frozenset({
     "expectedHackathonDate", "preferredDate", "alternateDate", "location", "eventFormat",
     "hasNonprofitList", "nonprofitDetails", "hasWorkedWithNonprofitsBefore",
     "nonprofitSource", "preferredNonprofitLocation", "specificRegion",
-    "responsibilities", "budget", "donationPercentage", "additionalInfo",
-    "agreeToContact", "agreeToTimeline",
+    "responsibilities", "budget", "hasCollegeFunding", "donationPercentage",
+    "additionalInfo", "agreeToContact", "agreeToTimeline",
 })
 
 
