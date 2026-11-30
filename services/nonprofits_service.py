@@ -20,6 +20,66 @@ logger = get_logger("nonprofits_service")
 
 ONE_MINUTE = 1*60
 
+# US state where the applicant lives. The form offers these plus
+# "Outside the United States" so non-US nonprofits can still apply.
+# Stored as the full state name, matching the frontend dropdown.
+# Opportunity Hack puts half its effort into Arizona nonprofits, so this
+# is how organizers tell an Arizona application from any other.
+US_STATE_OPTIONS = (
+    "Alabama",
+    "Alaska",
+    "Arizona",
+    "Arkansas",
+    "California",
+    "Colorado",
+    "Connecticut",
+    "Delaware",
+    "District of Columbia",
+    "Florida",
+    "Georgia",
+    "Hawaii",
+    "Idaho",
+    "Illinois",
+    "Indiana",
+    "Iowa",
+    "Kansas",
+    "Kentucky",
+    "Louisiana",
+    "Maine",
+    "Maryland",
+    "Massachusetts",
+    "Michigan",
+    "Minnesota",
+    "Mississippi",
+    "Missouri",
+    "Montana",
+    "Nebraska",
+    "Nevada",
+    "New Hampshire",
+    "New Jersey",
+    "New Mexico",
+    "New York",
+    "North Carolina",
+    "North Dakota",
+    "Ohio",
+    "Oklahoma",
+    "Oregon",
+    "Pennsylvania",
+    "Rhode Island",
+    "South Carolina",
+    "South Dakota",
+    "Tennessee",
+    "Texas",
+    "Utah",
+    "Vermont",
+    "Virginia",
+    "Washington",
+    "West Virginia",
+    "Wisconsin",
+    "Wyoming",
+    "Outside the United States",
+)
+
 _npo_list_cache: TTLCache = TTLCache(maxsize=1, ttl=300)  # 5-min TTL; cleared on save/update/delete
 
 
@@ -435,6 +495,15 @@ def save_npo_application(json):
     db = _get_db()
     logger.debug("NPO Application Save")
 
+    # Check the state before spending a reCAPTCHA verification on a request
+    # we would reject anyway.
+    state = (json.get("state") or "").strip()
+    if state not in US_STATE_OPTIONS:
+        raise InvalidInputError(
+            "State is required. Select the US state you live in, "
+            "or Outside the United States."
+        )
+
     token = json["token"]
     recaptcha_response = requests.post(
         f"https://www.google.com/recaptcha/api/siteverify?secret={google_recaptcha_key}&response={token}")
@@ -462,6 +531,7 @@ def save_npo_application(json):
         "organization": organization,
         "idea": idea,
         "isNonProfit": isNonProfit,
+        "state": state,
         "timestamp": datetime.now().isoformat()
     })
 
@@ -478,6 +548,7 @@ def save_npo_application(json):
 Name: `{name}`
 Email: `{email}`
 Organization: `{organization}`
+State: `{state}`
 Idea: `{idea}`
 Is Nonprofit: `{isNonProfit}`
 '''
