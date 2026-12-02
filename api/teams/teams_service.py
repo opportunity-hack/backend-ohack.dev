@@ -51,7 +51,7 @@ TEAM_COMPLETION_SLACK_ADMINS = [
 # Canonical 8-item Definition of Done. Must stay in lockstep with the frontend
 # COMPLETION_ITEMS array in src/components/Teams/TeamCompletionChecklist.js.
 COMPLETION_ITEMS = [
-    {"slug": "deployed", "label": "Deployed", "blurb": "Code is live in production (AWS, fly.io, GCP)."},
+    {"slug": "deployed", "label": "Deployed", "blurb": "All P0 Must Do requirements are live in production (AWS, fly.io, GCP)."},
     {"slug": "nonprofit_signoff", "label": "Nonprofit Signoff", "blurb": "Your nonprofit partner agrees the software meets their needs."},
     {"slug": "login_details", "label": "Login Details for Testing", "blurb": "Test credentials shared securely (changeable later)."},
     {"slug": "code_updated", "label": "Code Updated", "blurb": "All code, README, and docs in the designated GitHub repo."},
