@@ -214,6 +214,7 @@ def create_app():
     from api.meet import meet_views
     from api.mcp import mcp_views
     from api.letters import letters_views
+    from api.learn import learn_views
 
     app.register_blueprint(messages_views.bp)
     app.register_blueprint(exception_views.bp)
@@ -251,5 +252,6 @@ def create_app():
     app.register_blueprint(meet_views.bp)
     app.register_blueprint(mcp_views.bp)
     app.register_blueprint(letters_views.bp)
+    app.register_blueprint(learn_views.bp)
 
     return app
