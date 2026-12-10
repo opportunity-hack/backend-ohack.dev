@@ -5,16 +5,25 @@ shared class passcode and hands back a short-lived class token, (2) forwards a
 student's prompt to the OHack AI gateway with a server-held key, and (3) keeps
 a small, expiring "who is on which level" record for the teacher's live view.
 
-Never stored or logged: student code, prompts, answers, stories, passcodes.
+Never stored or logged: student code, prompts, answers, stories, passcodes
+(only a passcode HASH is kept).
+
+Everything an admin sets on /admin/learn lives in ONE Firestore doc,
+`learn_config/global`: the on/off switch, the classes (name, lesson, passcode
+hash), the secret that signs class tokens, the AI key (Fernet-encrypted) and
+the model order. No Fly secret is needed for a class. Environment variables
+are optional operator overrides (see README.md).
 
 Caveat that shapes this file: gunicorn runs several worker processes and there
 is no Redis, so the rate limits and the AI lane below are PER PROCESS. They
 protect the API's request threads; the gateway key's budget is the cost stop.
 """
+import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -24,9 +33,10 @@ from typing import Optional
 
 import requests
 from cachetools import TTLCache
+from cryptography.fernet import Fernet
 from google.cloud import firestore
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
-from werkzeug.security import check_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from common.log import get_logger
 from common.utils.slack import send_slack_audit
@@ -74,6 +84,19 @@ GATEWAY_READ_TIMEOUT = 25
 GATEWAY_DEADLINE = 28
 GATEWAY_MAX_TOKENS = 1500
 DEFAULT_AI_MODELS = ("gpt-oss-120b", "kimi-k2.7-code")
+# What an admin may pick from, and what a key made on /admin/learn may call.
+MODEL_CHOICES = ("gpt-oss-120b", "kimi-k2.7-code", "muse-spark")
+GATEWAY_KEY_BUDGET = 5.0   # dollars; the hard cost stop for a class
+GATEWAY_KEY_BUDGET_MAX = 25.0
+GATEWAY_KEY_DAYS = 30
+AI_TEST_READ_TIMEOUT = 15
+
+CLASS_NAME_MAX = 60
+PASSCODE_MIN = 6
+PASSCODE_MAX = 64
+MAX_CLASSES = 50
+# pbkdf2 (not scrypt) so any Werkzeug version can verify it.
+PASSCODE_HASH_METHOD = "pbkdf2:sha256:200000"
 
 STATES = ("editing", "running", "answering", "error", "idle")
 _ERROR_TYPE_RE = re.compile(r"^[A-Za-z]{1,40}$")
@@ -101,11 +124,12 @@ LESSONS = {
     },
 }
 
-_switch_cache = TTLCache(maxsize=1, ttl=5)
+_config_cache = TTLCache(maxsize=1, ttl=5)
 _roster_cache = TTLCache(maxsize=16, ttl=2)
 _cache_lock = threading.Lock()
-_switch_read_lock = threading.Lock()
-_last_known_disabled = False
+_config_read_lock = threading.Lock()
+_last_known_config = {}
+_gateway_plain = {}
 
 _ai_lane = threading.BoundedSemaphore(AI_CONCURRENCY)
 _story_totals = {}
@@ -169,18 +193,52 @@ def _limit(key, rule, message):
 
 
 # ---------------------------------------------------------------------------
-# Configuration (environment only — nothing secret lives in the repo)
+# Configuration: learn_config/global (set on /admin/learn) + optional env overrides
 # ---------------------------------------------------------------------------
 
-def _events():
-    """{slug: {"hash": ..., "lesson": ...}} from LEARN_EVENTS; {} when unset or broken."""
+def _config():
+    """learn_config/global, cached 5s. Unreadable -> the last copy that was read.
+
+    One thread reads at a time. That spares Firestore a burst every 5 seconds,
+    and it means the Firestore client's FIRST call in a fresh worker is made by
+    a single thread: a whole class joining a cold worker at the same instant
+    otherwise starts ~8 first calls together, which can deadlock the gRPC
+    client's one-time setup (seen locally Dec 2026; every /api/learn request
+    passes through here first, so this covers the class joining).
+    """
+    global _last_known_config
+    with _cache_lock:
+        if "v" in _config_cache:
+            return _config_cache["v"]
+    if not _config_read_lock.acquire(timeout=8):
+        return _last_known_config
+    try:
+        with _cache_lock:
+            if "v" in _config_cache:
+                return _config_cache["v"]
+        try:
+            snap = _get_db().collection(CONFIG_COLLECTION).document(CONFIG_DOC).get(timeout=6)
+            value = (snap.to_dict() or {}) if snap.exists else {}
+            _last_known_config = value
+        except Exception as e:  # Firestore hiccup: keep serving the last known settings
+            logger.warning("learn settings unreadable (%s); using the last known copy", type(e).__name__)
+            value = _last_known_config
+        with _cache_lock:
+            _config_cache["v"] = value
+        return value
+    finally:
+        _config_read_lock.release()
+
+
+def _env_events():
+    """Optional extra classes from LEARN_EVENTS; {} when unset or broken."""
     raw = os.environ.get("LEARN_EVENTS") or ""
     if not raw.strip():
         return {}
     try:
         parsed = json.loads(raw)
     except ValueError:
-        logger.error("LEARN_EVENTS is not valid JSON; the classroom cannot unlock.")
+        logger.error("LEARN_EVENTS is not valid JSON; ignoring it.")
         return {}
     events = {}
     for slug, spec in (parsed.items() if isinstance(parsed, dict) else []):
@@ -188,21 +246,109 @@ def _events():
             continue
         lesson = spec.get("lesson")
         if isinstance(spec.get("hash"), str) and spec["hash"] and lesson in LESSONS:
-            events[str(slug)] = {"hash": spec["hash"], "lesson": lesson}
+            events[str(slug)] = {"hash": spec["hash"], "lesson": lesson, "name": str(slug),
+                                 "source": "server", "updated_at": None}
     return events
 
 
+def _admin_classes(config):
+    """Classes saved on /admin/learn: {slug: {hash, lesson, name, source, updated_at}}."""
+    classes = config.get("classes") if isinstance(config, dict) else None
+    out = {}
+    for slug, spec in (classes.items() if isinstance(classes, dict) else []):
+        if not isinstance(spec, dict):
+            continue
+        if isinstance(spec.get("hash"), str) and spec["hash"] and spec.get("lesson") in LESSONS:
+            out[str(slug)] = {"hash": spec["hash"], "lesson": spec["lesson"],
+                              "name": str(spec.get("name") or slug), "source": "admin",
+                              "updated_at": spec.get("updated_at")}
+    return out
+
+
+def _events():
+    """Every class that can be joined. A class saved on /admin/learn wins a slug clash."""
+    events = _env_events()
+    events.update(_admin_classes(_config()))
+    return events
+
+
+def _models_source():
+    if (os.environ.get("LEARN_AI_MODELS") or "").strip():
+        return "server"
+    saved = _config().get("models")
+    if isinstance(saved, list) and any(m in MODEL_CHOICES for m in saved):
+        return "admin"
+    return "default"
+
+
 def _models():
-    raw = os.environ.get("LEARN_AI_MODELS") or ""
-    models = [m.strip() for m in raw.split(",") if m.strip()]
-    return models or list(DEFAULT_AI_MODELS)
+    source = _models_source()
+    if source == "server":
+        models = [m.strip() for m in os.environ["LEARN_AI_MODELS"].split(",") if m.strip()]
+        return models or list(DEFAULT_AI_MODELS)
+    if source == "admin":
+        return [m for m in _config()["models"] if m in MODEL_CHOICES]
+    return list(DEFAULT_AI_MODELS)
+
+
+def _token_secret():
+    env = os.environ.get("LEARN_TOKEN_SECRET") or ""
+    if env:
+        return env
+    saved = _config().get("token_secret")
+    return saved if isinstance(saved, str) else ""
 
 
 def _serializer() -> Optional[URLSafeTimedSerializer]:
-    secret = os.environ.get("LEARN_TOKEN_SECRET") or ""
+    secret = _token_secret()
     if not secret:
         return None
     return URLSafeTimedSerializer(secret, salt=TOKEN_SALT)
+
+
+def _fernet() -> Optional[Fernet]:
+    """Encrypts the AI key at rest (the same server key the team AI keys use)."""
+    raw = os.environ.get("GATEWAY_KEY_ENCRYPTION_KEY") or ""
+    if not raw:
+        return None
+    try:
+        return Fernet(raw.encode())
+    except Exception:
+        logger.error("GATEWAY_KEY_ENCRYPTION_KEY is not a valid Fernet key.")
+        return None
+
+
+def _gateway_base():
+    return (os.environ.get("LITELLM_BASE_URL") or "https://ai.ohack.dev").rstrip("/")
+
+
+def _saved_gateway(config):
+    saved = config.get("gateway") if isinstance(config, dict) else None
+    return saved if isinstance(saved, dict) else {}
+
+
+def _gateway_key():
+    """The key stories are written with: env override, else the one made on /admin/learn."""
+    env = os.environ.get("LEARN_GATEWAY_KEY") or ""
+    if env:
+        return env
+    encrypted = _saved_gateway(_config()).get("key_enc")
+    if not isinstance(encrypted, str) or not encrypted:
+        return ""
+    with _cache_lock:
+        if _gateway_plain.get("enc") == encrypted:
+            return _gateway_plain["key"]
+    fernet = _fernet()
+    if fernet is None:
+        return ""
+    try:
+        key = fernet.decrypt(encrypted.encode()).decode()
+    except Exception as e:
+        logger.error("learn AI key could not be decrypted (%s)", type(e).__name__)
+        return ""
+    with _cache_lock:
+        _gateway_plain.update({"enc": encrypted, "key": key})
+    return key
 
 
 def normalize_passcode(passcode):
@@ -236,37 +382,8 @@ def _env_disabled():
 
 
 def _admin_disabled():
-    """The admin's switch (Firestore), cached 5s. Unreadable -> last known value.
-
-    One thread reads at a time. That spares Firestore a burst every 5 seconds,
-    and it means the Firestore client's FIRST call in a fresh worker is made by
-    a single thread: a whole class joining a cold worker at the same instant
-    otherwise starts ~8 first calls together, which can deadlock the gRPC
-    client's one-time setup (seen locally Dec 2026; every /api/learn request
-    passes through here first, so this covers the class joining).
-    """
-    global _last_known_disabled
-    with _cache_lock:
-        if "v" in _switch_cache:
-            return _switch_cache["v"]
-    if not _switch_read_lock.acquire(timeout=8):
-        return _last_known_disabled
-    try:
-        with _cache_lock:
-            if "v" in _switch_cache:
-                return _switch_cache["v"]
-        try:
-            snap = _get_db().collection(CONFIG_COLLECTION).document(CONFIG_DOC).get(timeout=6)
-            value = bool((snap.to_dict() or {}).get("disabled")) if snap.exists else False
-            _last_known_disabled = value
-        except Exception as e:  # Firestore hiccup: keep serving the last known state
-            logger.warning("learn kill switch unreadable (%s); using last known value", type(e).__name__)
-            value = _last_known_disabled
-        with _cache_lock:
-            _switch_cache["v"] = value
-        return value
-    finally:
-        _switch_read_lock.release()
+    """The admin's switch. Firestore unreadable -> last known value (default: on)."""
+    return bool(_config().get("disabled"))
 
 
 def is_disabled():
@@ -279,7 +396,7 @@ def get_status():
 
 def clear_cache():
     with _cache_lock:
-        _switch_cache.clear()
+        _config_cache.clear()
         _roster_cache.clear()
 
 
@@ -296,7 +413,7 @@ def _match_event(passcode):
             if check_password_hash(spec["hash"], wanted):
                 return slug, spec["lesson"]
         except Exception:  # a malformed hash in the config must not 500 the route
-            logger.error("LEARN_EVENTS hash for %s could not be checked", slug)
+            logger.error("passcode hash for class %s could not be checked", slug)
     return None
 
 
@@ -363,6 +480,8 @@ def read_token(token):
         raise LearnError(401, "invalid_token", "Please join your class again.")
     if not isinstance(data, dict) or data.get("l") not in LESSONS or not data.get("s") or not data.get("e"):
         raise LearnError(401, "invalid_token", "Please join your class again.")
+    if data["e"] not in _events():  # the class was removed on /admin/learn
+        raise LearnError(401, "invalid_token", "Please join your class again.")
     return {"event": data["e"], "lesson": data["l"], "session_id": data["s"],
             "first_name": str(data.get("n") or "")[:FIRST_NAME_MAX]}
 
@@ -428,47 +547,57 @@ def _story_text(payload):
     return content.strip() if isinstance(content, str) else ""
 
 
+def _ask_model(key, model, prompt, lesson, read_timeout):
+    """One gateway call. Returns (story, problem); problem is None when a story came back."""
+    try:
+        resp = requests.post(
+            f"{_gateway_base()}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": LESSONS[lesson]["system_prompt"]},
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": GATEWAY_MAX_TOKENS,
+                "temperature": 0.9,
+            },
+            timeout=(GATEWAY_CONNECT_TIMEOUT, read_timeout),
+        )
+    except requests.Timeout:
+        logger.warning("learn gateway call timed out: model=%s", model)
+        return None, "timeout"
+    except requests.RequestException as e:
+        # Type only: the exception text can carry the URL.
+        logger.warning("learn gateway call failed: model=%s kind=%s", model, type(e).__name__)
+        return None, "network"
+    if resp.status_code != 200:
+        logger.warning("learn gateway answered %s for model=%s", resp.status_code, model)
+        return None, f"http_{resp.status_code}"
+    try:
+        story = _story_text(resp.json())
+    except ValueError:
+        story = ""
+    if not story:
+        logger.warning("learn gateway returned an empty story for model=%s", model)
+        return None, "empty"
+    return story[:STORY_MAX], None
+
+
 def _call_gateway(prompt, lesson):
     """Ask the gateway, trying each configured model in order. Returns the story or None."""
-    key = os.environ.get("LEARN_GATEWAY_KEY") or ""
+    key = _gateway_key()
     if not key:
-        logger.error("LEARN_GATEWAY_KEY is not set; AI stories are unavailable.")
+        logger.error("No AI key is set up for the classroom; AI stories are unavailable.")
         return None
-    base = (os.environ.get("LITELLM_BASE_URL") or "https://ai.ohack.dev").rstrip("/")
     deadline = time.monotonic() + GATEWAY_DEADLINE
     for model in _models():
         remaining = deadline - time.monotonic()
         if remaining < 3:
             break
-        try:
-            resp = requests.post(
-                f"{base}/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": LESSONS[lesson]["system_prompt"]},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "max_tokens": GATEWAY_MAX_TOKENS,
-                    "temperature": 0.9,
-                },
-                timeout=(GATEWAY_CONNECT_TIMEOUT, min(GATEWAY_READ_TIMEOUT, remaining)),
-            )
-        except requests.RequestException as e:
-            # Type only: the exception text can carry the URL.
-            logger.warning("learn gateway call failed: model=%s kind=%s", model, type(e).__name__)
-            continue
-        if resp.status_code != 200:
-            logger.warning("learn gateway answered %s for model=%s", resp.status_code, model)
-            continue
-        try:
-            story = _story_text(resp.json())
-        except ValueError:
-            story = ""
+        story, _problem = _ask_model(key, model, prompt, lesson, min(GATEWAY_READ_TIMEOUT, remaining))
         if story:
-            return story[:STORY_MAX]
-        logger.warning("learn gateway returned an empty story for model=%s", model)
+            return story
     return None
 
 
@@ -556,6 +685,8 @@ def _cleanup_expired_sometimes():
 
 
 def _known_event(event):
+    if isinstance(event, str) and event not in _events():
+        clear_cache()  # a class added a moment ago on another worker: read fresh once
     if not isinstance(event, str) or event not in _events():
         raise LearnError(400, "unknown_event", "Pick a class from the list.")
     return event
@@ -629,27 +760,257 @@ def clear_roster(body, actor):
 
 
 def get_admin_config():
-    admin_disabled = _admin_disabled()
+    """What /admin/learn shows. Names and yes/no only — never a hash, secret or key."""
+    config = _config()
+    admin_disabled = bool(config.get("disabled"))
+    env_key = bool(os.environ.get("LEARN_GATEWAY_KEY"))
+    saved = _saved_gateway(config)
+    saved_key = bool(saved.get("key_enc"))
+    gateway = {
+        "source": "server" if env_key else ("admin" if saved_key else None),
+        "can_create": bool(not env_key and _fernet() and os.environ.get("LITELLM_MASTER_KEY")),
+    }
+    if not env_key and saved_key:
+        for field in ("alias", "max_budget", "created_at", "expires_at"):
+            gateway[field] = saved.get(field)
+    events = [
+        {"slug": slug, "name": spec["name"], "lesson": spec["lesson"],
+         "source": spec["source"], "updated_at": spec["updated_at"]}
+        for slug, spec in _events().items()
+    ]
     return {
         "disabled": admin_disabled,
         "env_disabled": _env_disabled(),
         "effective": "off" if (admin_disabled or _env_disabled()) else "on",
-        "events": [{"slug": slug, "lesson": spec["lesson"]} for slug, spec in sorted(_events().items())],
-        "gateway_configured": bool(os.environ.get("LEARN_GATEWAY_KEY")),
-        "token_secret_configured": bool(os.environ.get("LEARN_TOKEN_SECRET")),
+        "events": sorted(events, key=lambda e: (e["name"].lower(), e["slug"])),
+        "lessons": [{"slug": slug, "levels": spec["levels"]} for slug, spec in sorted(LESSONS.items())],
+        "token_secret_configured": bool(_token_secret()),
+        "token_secret_source": ("server" if os.environ.get("LEARN_TOKEN_SECRET")
+                                else ("admin" if _token_secret() else None)),
+        "gateway_configured": bool(_gateway_key()),
+        "gateway": gateway,
         "models": _models(),
+        "models_source": _models_source(),
+        "model_choices": list(MODEL_CHOICES),
     }
+
+
+def _fresh_config():
+    """The settings doc read straight from Firestore (admin writes must not use a stale copy)."""
+    snap = _get_db().collection(CONFIG_COLLECTION).document(CONFIG_DOC).get(timeout=10)
+    return (snap.to_dict() or {}) if snap.exists else {}
+
+
+def _write_config(fields, actor):
+    fields = dict(fields)
+    fields.update({"updated_at": _iso(_now()), "updated_by": actor})
+    _get_db().collection(CONFIG_COLLECTION).document(CONFIG_DOC).set(fields, merge=True)
+    clear_cache()
+
+
+def _slugify(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40].strip("-")
+
+
+def save_class(body, actor):
+    """Add a class, or change one. The passcode is hashed here and never stored or logged."""
+    body = body if isinstance(body, dict) else {}
+    name = " ".join(str(body.get("name") or "").split())
+    if not 1 <= len(name) <= CLASS_NAME_MAX:
+        raise LearnError(400, "invalid_class", f"Give the class a name (up to {CLASS_NAME_MAX} characters).")
+    lesson = body.get("lesson")
+    if lesson not in LESSONS:
+        raise LearnError(400, "invalid_class", "Pick a lesson from the list.")
+    config = _fresh_config()
+    classes = _admin_classes(config)
+    slug = body.get("slug")
+    if slug:
+        if slug not in classes:
+            raise LearnError(404, "unknown_event", "That class no longer exists. Refresh the page.")
+    else:
+        slug = _slugify(name)
+        if not slug:
+            raise LearnError(400, "invalid_class", "Use some letters or numbers in the class name.")
+        if slug in classes or slug in _env_events():
+            raise LearnError(409, "class_exists", "A class with that name already exists. Pick a different name.")
+        if len(classes) >= MAX_CLASSES:
+            raise LearnError(400, "invalid_class", "That's the most classes we keep. Delete an old one first.")
+    passcode = body.get("passcode")
+    if isinstance(passcode, str) and passcode.strip():
+        wanted = normalize_passcode(passcode)
+        if not PASSCODE_MIN <= len(wanted) <= PASSCODE_MAX:
+            raise LearnError(400, "invalid_passcode_choice",
+                             f"Use a passcode of {PASSCODE_MIN} to {PASSCODE_MAX} characters.")
+        others = {**_env_events(), **classes}
+        others.pop(slug, None)
+        for spec in others.values():
+            try:
+                clash = check_password_hash(spec["hash"], wanted)
+            except Exception:
+                clash = False
+            if clash:
+                # Two classes with one passcode: nobody could tell which one a student meant.
+                raise LearnError(409, "passcode_in_use",
+                                 "Another class already uses that passcode. Pick a different one.")
+        passcode_hash = generate_password_hash(wanted, method=PASSCODE_HASH_METHOD)
+    elif slug in classes:
+        passcode_hash = classes[slug]["hash"]  # left blank on an edit = keep the passcode
+    else:
+        raise LearnError(400, "invalid_passcode_choice", "Type a passcode for the class.")
+    fields = {"classes": {slug: {"name": name, "lesson": lesson, "hash": passcode_hash,
+                                 "updated_at": _iso(_now()), "updated_by": actor}}}
+    if not os.environ.get("LEARN_TOKEN_SECRET") and not config.get("token_secret"):
+        # Made once, by the server. Nobody ever needs to see or set it.
+        fields["token_secret"] = secrets.token_urlsafe(48)
+    _write_config(fields, actor)
+    _audit("learn_class_saved", f"Learn class saved: {name} ({slug})",
+           {"class": slug, "lesson": lesson, "passcode_changed": bool(passcode and str(passcode).strip()),
+            "by": actor})
+    return get_admin_config()
+
+
+def delete_class(body, actor):
+    """Remove a class and its list. Students still in it are asked to join again."""
+    slug = body.get("slug") if isinstance(body, dict) else None
+    if not isinstance(slug, str) or slug not in _admin_classes(_fresh_config()):
+        raise LearnError(404, "unknown_event", "That class no longer exists. Refresh the page.")
+    # merge=True deep-merges maps, so a nested key is removed with DELETE_FIELD.
+    _write_config({"classes": {slug: firestore.DELETE_FIELD}}, actor)
+    removed = 0
+    for doc in _get_db().collection(SESSIONS_COLLECTION).where("event", "==", slug).stream():
+        doc.reference.delete()
+        removed += 1
+    clear_cache()
+    _audit("learn_class_deleted", f"Learn class deleted: {slug}", {"class": slug, "removed": removed, "by": actor})
+    return get_admin_config()
+
+
+def end_all_sessions(actor):
+    """Sign every student out now (their code stays in their tab; they join again)."""
+    if os.environ.get("LEARN_TOKEN_SECRET"):
+        raise LearnError(409, "server_setting",
+                         "Sign-in is controlled by a server setting (LEARN_TOKEN_SECRET), so it can't be reset here.")
+    _write_config({"token_secret": secrets.token_urlsafe(48)}, actor)
+    _audit("learn_sessions_ended", "Learn classroom: every student signed out", {"by": actor})
+    return get_admin_config()
+
+
+def set_models(body, actor):
+    """Which AI models write the stories, tried in this order."""
+    if (os.environ.get("LEARN_AI_MODELS") or "").strip():
+        raise LearnError(409, "server_setting",
+                         "The models are fixed by a server setting (LEARN_AI_MODELS), so they can't be changed here.")
+    models = body.get("models") if isinstance(body, dict) else None
+    ok = (isinstance(models, list) and 1 <= len(models) <= len(MODEL_CHOICES)
+          and all(m in MODEL_CHOICES for m in models) and len(set(models)) == len(models))
+    if not ok:
+        raise LearnError(400, "invalid_models", "Pick one or more models from the list, each once.")
+    _write_config({"models": list(models)}, actor)
+    _audit("learn_models_set", f"Learn AI models set: {', '.join(models)}", {"models": models, "by": actor})
+    return get_admin_config()
+
+
+def create_gateway_key(body, actor):
+    """Make the AI key the classroom uses, with a spending limit. Replaces the current one."""
+    if os.environ.get("LEARN_GATEWAY_KEY"):
+        raise LearnError(409, "server_setting",
+                         "The AI key is fixed by a server setting (LEARN_GATEWAY_KEY), so it can't be replaced here.")
+    fernet, master = _fernet(), os.environ.get("LITELLM_MASTER_KEY")
+    if fernet is None or not master:
+        raise LearnError(503, "gateway_admin_not_configured",
+                         "This server can't create AI keys yet (LITELLM_MASTER_KEY or "
+                         "GATEWAY_KEY_ENCRYPTION_KEY is missing).")
+    budget = body.get("budget", GATEWAY_KEY_BUDGET) if isinstance(body, dict) else GATEWAY_KEY_BUDGET
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 1 <= budget <= GATEWAY_KEY_BUDGET_MAX:
+        raise LearnError(400, "invalid_budget",
+                         f"Pick a spending limit from $1 to ${int(GATEWAY_KEY_BUDGET_MAX)}.")
+    now = _now()
+    alias = f"learn-classroom-{now:%Y%m%d-%H%M%S}"
+    headers = {"Authorization": f"Bearer {master}"}
+    problem = LearnError(502, "gateway_unreachable",
+                         "The AI gateway didn't create a key. Nothing changed. Try again in a minute.")
+    try:
+        resp = requests.post(
+            f"{_gateway_base()}/key/generate",
+            json={"key_alias": alias, "models": list(MODEL_CHOICES), "max_budget": float(budget),
+                  "duration": f"{GATEWAY_KEY_DAYS}d",
+                  "metadata": {"purpose": "ohack-learn-classroom", "provisioned_by": "admin-learn"}},
+            headers=headers, timeout=30,
+        )
+    except requests.RequestException as e:
+        logger.warning("learn AI key not created: %s", type(e).__name__)
+        raise problem
+    try:
+        key = resp.json().get("key") if resp.status_code == 200 else None
+    except ValueError:
+        key = None
+    if not isinstance(key, str) or not key:
+        logger.warning("learn AI key not created: gateway answered %s", resp.status_code)
+        raise problem
+    old_key = _gateway_key()
+    _write_config({"gateway": {
+        "key_enc": fernet.encrypt(key.encode()).decode(), "alias": alias, "max_budget": float(budget),
+        "created_at": _iso(now), "created_by": actor,
+        "expires_at": _iso(now + timedelta(days=GATEWAY_KEY_DAYS)),
+    }}, actor)
+    if old_key:  # best effort: the old key also dies on its own budget and expiry
+        try:
+            requests.post(f"{_gateway_base()}/key/delete", json={"keys": [old_key]}, headers=headers, timeout=15)
+        except requests.RequestException as e:
+            logger.warning("old learn AI key not deleted: %s", type(e).__name__)
+    _audit("learn_gateway_key_created", f"Learn AI key created ({alias}, ${budget:g} limit)",
+           {"alias": alias, "max_budget": float(budget), "by": actor})
+    return get_admin_config()
+
+
+def get_gateway_usage():
+    """How much of the AI key's limit is spent. Never raises; `available` False when unknown."""
+    key, master = _gateway_key(), os.environ.get("LITELLM_MASTER_KEY")
+    unknown = {"available": False, "spend": None, "max_budget": None}
+    if not key or not master:
+        return unknown
+    try:
+        # GET with the key's sha256 (LiteLLM stores keys hashed; a hash can't authenticate).
+        resp = requests.get(f"{_gateway_base()}/key/info",
+                            params={"key": hashlib.sha256(key.encode()).hexdigest()},
+                            headers={"Authorization": f"Bearer {master}"}, timeout=10)
+        payload = resp.json() if resp.status_code == 200 else None
+    except (requests.RequestException, ValueError) as e:
+        logger.warning("learn AI key usage lookup failed: %s", type(e).__name__)
+        return unknown
+    info = payload.get("info") if isinstance(payload, dict) else None
+    if not isinstance(info, dict) or not isinstance(info.get("spend"), (int, float)):
+        return unknown
+    return {"available": True, "spend": info["spend"], "max_budget": info.get("max_budget")}
+
+
+def test_ai():
+    """One real story per model, timed — the check to run before a class."""
+    key = _gateway_key()
+    if not key:
+        raise LearnError(409, "no_gateway_key", "Create an AI key first.")
+    prompt = ("Write a story where: the hero is named Sam, they are from Phoenix, "
+              "they love coding, their best friend is Rio.")
+    results = []
+    for model in _models():
+        started = time.monotonic()
+        story, problem = _ask_model(key, model, prompt, "story", AI_TEST_READ_TIMEOUT)
+        results.append({"model": model, "ok": bool(story), "problem": problem,
+                        "seconds": round(time.monotonic() - started, 1),
+                        "sample": (story or "")[:400]})
+    return {"results": results}
+
+
+test_ai.__test__ = False  # not a pytest test
 
 
 def set_kill_switch(body, actor):
     disabled = body.get("disabled") if isinstance(body, dict) else None
     if not isinstance(disabled, bool):
         raise LearnError(400, "invalid_request", "Send {\"disabled\": true} or {\"disabled\": false}.")
-    global _last_known_disabled
-    _get_db().collection(CONFIG_COLLECTION).document(CONFIG_DOC).set(
-        {"disabled": disabled, "updated_at": _iso(_now()), "updated_by": actor}, merge=True)
-    _last_known_disabled = disabled
-    clear_cache()
+    global _last_known_config
+    _write_config({"disabled": disabled}, actor)
+    _last_known_config = {**_last_known_config, "disabled": disabled}
     _audit("learn_kill_switch", f"Learn classroom turned {'OFF' if disabled else 'ON'}",
            {"disabled": disabled, "by": actor})
     return get_admin_config()

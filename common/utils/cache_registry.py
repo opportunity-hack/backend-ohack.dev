@@ -109,9 +109,9 @@ CACHES = (
        "/profile giveaways reload. Was 60s."),
     _c("api.giveaways.giveaways_service", "_all_campaigns", "cached", 10, READ_AFTER_WRITE,
        "Backed by _campaign_cache."),
-    _c("api.learn.learn_service", "_switch_cache", "ttlcache", 5, READ_AFTER_WRITE,
-       "Classroom kill switch (learn_config/global). 5s is how long another worker "
-       "keeps serving after an admin turns it off; LEARN_DISABLED is the instant floor."),
+    _c("api.learn.learn_service", "_config_cache", "ttlcache", 5, READ_AFTER_WRITE,
+       "Classroom settings (learn_config/global): on/off switch, classes, AI key, models. "
+       "5s is how long another worker takes to see a change made on /admin/learn."),
     _c("api.learn.learn_service", "_roster_cache", "ttlcache", 2, READ_AFTER_WRITE,
        "Teacher's live roster, polled every 3s by /admin/learn."),
     _c("api.mcp.tokens_service", "_identity_cache", "ttlcache", 60, STATIC,

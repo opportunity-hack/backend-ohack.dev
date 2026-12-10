@@ -121,3 +121,45 @@ def admin_config():
 @auth.require_org_member_with_permission("volunteer.admin", req_to_org_id=getOrgId)
 def admin_kill_switch():
     return _run(svc.set_kill_switch, _body(), _actor())
+
+
+@bp.route("/admin/classes", methods=["POST"])
+@auth.require_org_member_with_permission("volunteer.admin", req_to_org_id=getOrgId)
+def admin_class_save():
+    return _run(svc.save_class, _body(), _actor())
+
+
+@bp.route("/admin/classes/delete", methods=["POST"])
+@auth.require_org_member_with_permission("volunteer.admin", req_to_org_id=getOrgId)
+def admin_class_delete():
+    return _run(svc.delete_class, _body(), _actor())
+
+
+@bp.route("/admin/sessions/end", methods=["POST"])
+@auth.require_org_member_with_permission("volunteer.admin", req_to_org_id=getOrgId)
+def admin_sessions_end():
+    return _run(svc.end_all_sessions, _actor())
+
+
+@bp.route("/admin/models", methods=["POST"])
+@auth.require_org_member_with_permission("volunteer.admin", req_to_org_id=getOrgId)
+def admin_models():
+    return _run(svc.set_models, _body(), _actor())
+
+
+@bp.route("/admin/gateway-key", methods=["POST"])
+@auth.require_org_member_with_permission("volunteer.admin", req_to_org_id=getOrgId)
+def admin_gateway_key():
+    return _run(svc.create_gateway_key, _body(), _actor())
+
+
+@bp.route("/admin/gateway-key/usage", methods=["GET"])
+@auth.require_org_member_with_permission("volunteer.admin", req_to_org_id=getOrgId)
+def admin_gateway_usage():
+    return _run(svc.get_gateway_usage)
+
+
+@bp.route("/admin/ai-test", methods=["POST"])
+@auth.require_org_member_with_permission("volunteer.admin", req_to_org_id=getOrgId)
+def admin_ai_test():
+    return _run(svc.test_ai)

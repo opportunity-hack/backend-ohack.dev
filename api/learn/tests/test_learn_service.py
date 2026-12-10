@@ -462,7 +462,8 @@ def test_switch_defaults_to_on_when_never_set_and_firestore_is_down(env):
 
 def test_admin_config_reports_names_never_secrets(env):
     cfg = env.svc.get_admin_config()
-    assert cfg["events"] == [{"slug": EVENT, "lesson": "story"}]
+    assert cfg["events"] == [{"slug": EVENT, "name": EVENT, "lesson": "story",
+                              "source": "server", "updated_at": None}]
     assert cfg["gateway_configured"] is True and cfg["token_secret_configured"] is True
     assert cfg["models"] == ["gpt-oss-120b", "kimi-k2.7-code"]
     dumped = json.dumps(cfg)
