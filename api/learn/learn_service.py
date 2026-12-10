@@ -56,7 +56,17 @@ PROGRESS_PER_STUDENT = (30, 60)
 # Each AI call holds a request thread for seconds. A worker has 8 threads, so
 # at most 4 may wait on the gateway; the rest answer "busy" at once and the
 # student's browser quietly tries again.
-AI_CONCURRENCY = 4
+# LEARN_AI_CONCURRENCY tunes it without a code change (1-7; default 4).
+
+
+def _ai_concurrency():
+    try:
+        return min(max(int(os.environ.get("LEARN_AI_CONCURRENCY") or 4), 1), 7)
+    except ValueError:
+        return 4
+
+
+AI_CONCURRENCY = _ai_concurrency()
 BUSY_RETRY_AFTER = 2
 
 GATEWAY_CONNECT_TIMEOUT = 5
@@ -94,6 +104,7 @@ LESSONS = {
 _switch_cache = TTLCache(maxsize=1, ttl=5)
 _roster_cache = TTLCache(maxsize=16, ttl=2)
 _cache_lock = threading.Lock()
+_switch_read_lock = threading.Lock()
 _last_known_disabled = False
 
 _ai_lane = threading.BoundedSemaphore(AI_CONCURRENCY)
@@ -225,21 +236,37 @@ def _env_disabled():
 
 
 def _admin_disabled():
-    """The admin's switch (Firestore), cached 5s. Unreadable -> last known value."""
+    """The admin's switch (Firestore), cached 5s. Unreadable -> last known value.
+
+    One thread reads at a time. That spares Firestore a burst every 5 seconds,
+    and it means the Firestore client's FIRST call in a fresh worker is made by
+    a single thread: a whole class joining a cold worker at the same instant
+    otherwise starts ~8 first calls together, which can deadlock the gRPC
+    client's one-time setup (seen locally Dec 2026; every /api/learn request
+    passes through here first, so this covers the class joining).
+    """
     global _last_known_disabled
     with _cache_lock:
         if "v" in _switch_cache:
             return _switch_cache["v"]
+    if not _switch_read_lock.acquire(timeout=8):
+        return _last_known_disabled
     try:
-        snap = _get_db().collection(CONFIG_COLLECTION).document(CONFIG_DOC).get()
-        value = bool((snap.to_dict() or {}).get("disabled")) if snap.exists else False
-        _last_known_disabled = value
-    except Exception as e:  # Firestore hiccup: keep serving the last known state
-        logger.warning("learn kill switch unreadable (%s); using last known value", type(e).__name__)
-        value = _last_known_disabled
-    with _cache_lock:
-        _switch_cache["v"] = value
-    return value
+        with _cache_lock:
+            if "v" in _switch_cache:
+                return _switch_cache["v"]
+        try:
+            snap = _get_db().collection(CONFIG_COLLECTION).document(CONFIG_DOC).get(timeout=6)
+            value = bool((snap.to_dict() or {}).get("disabled")) if snap.exists else False
+            _last_known_disabled = value
+        except Exception as e:  # Firestore hiccup: keep serving the last known state
+            logger.warning("learn kill switch unreadable (%s); using last known value", type(e).__name__)
+            value = _last_known_disabled
+        with _cache_lock:
+            _switch_cache["v"] = value
+        return value
+    finally:
+        _switch_read_lock.release()
 
 
 def is_disabled():
@@ -303,7 +330,7 @@ def unlock(body, client_ip):
     doc = _session_fields(event, lesson, first_name, now)
     doc.update({
         "level": 0, "state": "editing", "last_error": None, "error_streak": 0,
-        "runs": 0, "stories": 0, "help": False, "joined_at": _iso(now),
+        "runs": 0, "stories": 0, "help": False, "stuck_seconds": 0, "joined_at": _iso(now),
     })
     try:
         _get_db().collection(SESSIONS_COLLECTION).document(session_id).set(doc)
@@ -365,7 +392,8 @@ def _clean_progress(body, lesson):
             out["last_error"] = {"type": err["type"], "line": _bounded_int(err.get("line"), 1, 5000)}
         elif err is None:
             out["last_error"] = None
-    for key, high in (("error_streak", 999), ("runs", 9999)):
+    # stuck_seconds = how long since this student last earned a level.
+    for key, high in (("error_streak", 999), ("runs", 9999), ("stuck_seconds", 86400)):
         value = _bounded_int(body.get(key), 0, high)
         if value is not None:
             out[key] = value
@@ -466,14 +494,16 @@ def generate_story(token, body, client_ip):
     if used >= GENERATE_TOTAL_PER_STUDENT:
         raise LearnError(429, "rate_limited",
                          "You've made lots of stories today! That's the limit for this class.")
-    _limit(("gen", sid), GENERATE_PER_STUDENT,
-           "You're going fast! Wait a few seconds, then run it again.")
-    _limit(("gen-ip", client_ip), GENERATE_PER_IP,
-           "The class is making lots of stories. Wait a few seconds, then run it again.")
+    # The lane comes BEFORE the per-student limits: a "busy, try again" answer
+    # must not use up the student's allowance (their browser retries quietly).
     if not _ai_lane.acquire(blocking=False):
         raise LearnError(429, "busy", "The AI is busy with your classmates. Trying again...",
                          retry_after=BUSY_RETRY_AFTER)
     try:
+        _limit(("gen", sid), GENERATE_PER_STUDENT,
+               "You're going fast! Wait a few seconds, then run it again.")
+        _limit(("gen-ip", client_ip), GENERATE_PER_IP,
+               "The class is making lots of stories. Wait a few seconds, then run it again.")
         story = _call_gateway(prompt, session["lesson"])
     finally:
         _ai_lane.release()
@@ -555,6 +585,7 @@ def get_roster(event):
             "runs": data.get("runs") or 0,
             "stories": data.get("stories") or 0,
             "help": bool(data.get("help")),
+            "stuck_seconds": data.get("stuck_seconds") or 0,
             "joined_at": data.get("joined_at"),
             "last_seen": _iso(seen) if seen else None,
             "active": bool(seen and (now - seen).total_seconds() <= ACTIVE_WINDOW_SECONDS),

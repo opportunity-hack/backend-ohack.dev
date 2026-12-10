@@ -38,7 +38,10 @@ def main():
         sys.exit("Use at least 6 characters.")
 
     events = json.loads(args.merge) if args.merge.strip() else {}
-    events[args.event] = {"hash": generate_password_hash(passcode), "lesson": args.lesson}
+    # pbkdf2 (not the scrypt default): verifiable by every Werkzeug version, and
+    # ~50 ms per check so 40 students joining at once do not queue.
+    events[args.event] = {"hash": generate_password_hash(passcode, method="pbkdf2:sha256:200000"),
+                          "lesson": args.lesson}
     print(json.dumps(events))
     print("\nStudents can type it in any letter case; extra spaces are ignored.", file=sys.stderr)
 

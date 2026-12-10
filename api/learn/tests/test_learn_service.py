@@ -146,6 +146,7 @@ def test_progress_saves_only_allowed_bounded_fields(env):
     token = _join(env)["token"]
     env.svc.save_progress(token, {
         "level": 99, "state": "running", "runs": 3, "error_streak": 2, "help": True,
+        "stuck_seconds": 10 ** 9,
         "last_error": {"type": "IndentationError", "line": 43, "text": "secret code"},
         "code": "print('private')", "prompt": "private", "stories": 500, "first_name": "Hacker",
         "event": "other-class",
@@ -153,6 +154,7 @@ def test_progress_saves_only_allowed_bounded_fields(env):
     (doc,) = _sessions(env).values()
     assert doc["level"] == 5 and doc["state"] == "running" and doc["runs"] == 3 and doc["help"] is True
     assert doc["last_error"] == {"type": "IndentationError", "line": 43}
+    assert doc["stuck_seconds"] == 86400
     assert doc["stories"] == 0 and doc["first_name"] == "Ada" and doc["event"] == EVENT
     assert "code" not in doc and "prompt" not in doc
 
@@ -287,6 +289,34 @@ def test_full_ai_lane_answers_busy_at_once(env, monkeypatch):
     assert env.svc.generate_story(token, {"prompt": "hi"}, IP)["story"] == "x"
 
 
+def test_busy_answers_do_not_use_up_the_students_allowance(env, monkeypatch):
+    monkeypatch.setattr(env.svc, "GENERATE_PER_STUDENT", (1, 60))
+    token = _join(env)["token"]
+    _gateway(env, monkeypatch, [_completion("x")])
+    held = [env.svc._ai_lane.acquire(blocking=False) for _ in range(env.svc.AI_CONCURRENCY)]
+    try:
+        for _ in range(5):  # the browser retrying quietly
+            with pytest.raises(env.svc.LearnError) as e:
+                env.svc.generate_story(token, {"prompt": "hi"}, IP)
+            assert e.value.error == "busy"
+    finally:
+        for _ in held:
+            env.svc._ai_lane.release()
+    assert env.svc.generate_story(token, {"prompt": "hi"}, IP)["story"] == "x"
+
+
+def test_lane_is_released_when_a_student_is_rate_limited(env, monkeypatch):
+    monkeypatch.setattr(env.svc, "GENERATE_PER_STUDENT", (1, 60))
+    token, other = _join(env)["token"], _join(env, "Bo")["token"]
+    _gateway(env, monkeypatch, [_completion("x")])
+    env.svc.generate_story(token, {"prompt": "hi"}, IP)
+    for _ in range(env.svc.AI_CONCURRENCY + 2):
+        with pytest.raises(env.svc.LearnError) as e:
+            env.svc.generate_story(token, {"prompt": "hi"}, IP)
+        assert e.value.error == "rate_limited"
+    assert env.svc.generate_story(other, {"prompt": "hi"}, IP)["story"] == "x"
+
+
 def test_lane_is_released_after_a_gateway_failure(env, monkeypatch):
     token = _join(env)["token"]
     _gateway(env, monkeypatch, [requests.ConnectionError("x")])
@@ -340,7 +370,8 @@ def test_roster_counts_active_and_help(env, monkeypatch):
     assert by_name["Ada"]["last_error"] == {"type": "NameError", "line": 9}
     assert roster["levels"] == 5 and roster["lesson"] == "story"
     assert set(by_name["Ada"]) == {"id", "first_name", "level", "state", "last_error", "error_streak",
-                                   "runs", "stories", "help", "joined_at", "last_seen", "active"}
+                                   "runs", "stories", "help", "stuck_seconds", "joined_at", "last_seen",
+                                   "active"}
 
 
 def test_roster_drops_and_deletes_sessions_older_than_a_day(env, monkeypatch):
@@ -436,3 +467,28 @@ def test_admin_config_reports_names_never_secrets(env):
     assert cfg["models"] == ["gpt-oss-120b", "kimi-k2.7-code"]
     dumped = json.dumps(cfg)
     assert "unit-test" not in dumped and "pbkdf2" not in dumped and "hash" not in dumped
+
+
+def test_switch_is_read_by_one_thread_at_a_time(env, monkeypatch):
+    """A class joining a cold worker must not start many first Firestore calls at once."""
+    import threading
+    import time
+
+    active, peak = [0], [0]
+    real_get = env.db.collection("learn_config").document("global").__class__.get
+
+    def slow_get(self, timeout=None):
+        active[0] += 1
+        peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        active[0] -= 1
+        return real_get(self, timeout=timeout)
+
+    monkeypatch.setattr(env.db.collection("x").document("y").__class__, "get", slow_get)
+    env.svc.clear_cache()
+    threads = [threading.Thread(target=env.svc.is_disabled) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert peak[0] == 1 and env.db.reads == 1

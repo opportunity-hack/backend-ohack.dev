@@ -20,7 +20,8 @@ class FakeRef:
     def _docs(self):
         return self._db.data.setdefault(self._collection, {})
 
-    def get(self):
+    def get(self, timeout=None):
+        self._db.reads += 1
         if self._db.fail_reads:
             raise RuntimeError("firestore down")
         return FakeSnap(self, self._docs().get(self.id))
@@ -74,7 +75,7 @@ class FakeQuery:
 
 class FakeDb:
     def __init__(self):
-        self.data, self.writes = {}, []
+        self.data, self.writes, self.reads = {}, [], 0
         self.fail_reads = self.fail_writes = False
 
     def collection(self, name):
