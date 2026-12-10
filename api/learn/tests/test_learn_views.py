@@ -18,6 +18,13 @@ ADMIN_ROUTES = [
     ("post", "/api/learn/admin/roster/clear"),
     ("get", "/api/learn/admin/config"),
     ("post", "/api/learn/admin/kill-switch"),
+    ("post", "/api/learn/admin/classes"),
+    ("post", "/api/learn/admin/classes/delete"),
+    ("post", "/api/learn/admin/sessions/end"),
+    ("post", "/api/learn/admin/models"),
+    ("post", "/api/learn/admin/gateway-key"),
+    ("get", "/api/learn/admin/gateway-key/usage"),
+    ("post", "/api/learn/admin/ai-test"),
 ]
 
 
@@ -167,3 +174,31 @@ def test_unexpected_errors_never_leak_details(load, env, monkeypatch):
     resp = client.get("/api/learn/status")
     assert resp.status_code == 500 and "sk-123" not in resp.get_data(as_text=True)
     assert resp.get_json()["error"] == "server_error"
+
+
+def test_admin_adds_a_class_and_a_student_joins_it_with_no_env_config(load, env, monkeypatch):
+    for name in ("LEARN_EVENTS", "LEARN_TOKEN_SECRET"):
+        monkeypatch.delenv(name)
+    env.svc.clear_cache()
+    client = load()
+    assert _join(client, passcode="blue-otter-99").status_code == 503
+    saved = client.post("/api/learn/admin/classes", headers=ADMIN,
+                        json={"name": "Morning", "lesson": "story", "passcode": "Blue-Otter-99"})
+    assert saved.status_code == 200 and saved.headers["Cache-Control"] == "no-store"
+    assert [e["slug"] for e in saved.get_json()["events"]] == ["morning"]
+    assert "Blue-Otter-99" not in saved.get_data(as_text=True)
+    joined = _join(client, passcode="blue-otter-99")
+    assert joined.status_code == 200 and joined.get_json()["event"] == "morning"
+    assert client.get("/api/learn/admin/roster?event=morning", headers=ADMIN).get_json()["counts"]["joined"] == 1
+    gone = client.post("/api/learn/admin/classes/delete", headers=ADMIN, json={"slug": "morning"})
+    assert gone.status_code == 200 and gone.get_json()["events"] == []
+    token = joined.get_json()["token"]
+    assert client.post("/api/learn/progress", headers=_student(token), json={"level": 1}).status_code == 401
+
+
+def test_admin_setup_still_works_while_the_classroom_is_off(load, env):
+    client = load()
+    client.post("/api/learn/admin/kill-switch", headers=ADMIN, json={"disabled": True})
+    saved = client.post("/api/learn/admin/classes", headers=ADMIN,
+                        json={"name": "Later", "lesson": "story", "passcode": "quiet-heron-12"})
+    assert saved.status_code == 200 and saved.get_json()["disabled"] is True

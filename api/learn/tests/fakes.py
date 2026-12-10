@@ -4,6 +4,23 @@ from copy import deepcopy
 from google.cloud import firestore
 
 
+def _merge(target, data, deep):
+    """Like Firestore's set(): with merge=True maps merge key by key and
+    DELETE_FIELD removes a key; without it the value simply replaces."""
+    for key, value in data.items():
+        if value is firestore.DELETE_FIELD:
+            target.pop(key, None)
+        elif isinstance(value, firestore.Increment):
+            target[key] = (target.get(key) or 0) + value.value
+        elif deep and isinstance(value, dict) and isinstance(target.get(key), dict):
+            _merge(target[key], value, deep)
+        elif isinstance(value, dict):
+            target[key] = {}
+            _merge(target[key], value, deep)
+        else:
+            target[key] = deepcopy(value)
+
+
 class FakeSnap:
     def __init__(self, ref, data):
         self.reference, self.id, self._data = ref, ref.id, data
@@ -30,11 +47,7 @@ class FakeRef:
         if self._db.fail_writes:
             raise RuntimeError("firestore down")
         current = deepcopy(self._docs().get(self.id) or {}) if merge else {}
-        for key, value in data.items():
-            if isinstance(value, firestore.Increment):
-                current[key] = (current.get(key) or 0) + value.value
-            else:
-                current[key] = deepcopy(value)
+        _merge(current, data, deep=merge)
         self._docs()[self.id] = current
         self._db.writes.append((self._collection, self.id, dict(data)))
 

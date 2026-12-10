@@ -1,4 +1,7 @@
-"""Turn a class passcode into the LEARN_EVENTS secret for the /learn classroom.
+"""OPTIONAL. Classes and passcodes are normally set on /admin/learn — use that.
+
+This makes the LEARN_EVENTS environment override (an extra, read-only class)
+for an operator who wants one outside the admin page.
 
 The passcode is typed at a hidden prompt (never a command-line argument, so it
 stays out of shell history) and is never written anywhere. Only its hash is

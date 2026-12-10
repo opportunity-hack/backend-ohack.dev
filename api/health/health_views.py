@@ -25,10 +25,6 @@ CONFIGURED_FLAGS = {
     "STRIPE_SECRET_KEY": "stripe_configured",
     "BACKEND_CRON_TOKEN": "cron_token_configured",
     "STRIPE_HACKER_DEPOSIT_WEBHOOK_SECRET": "hacker_deposit_webhook_configured",
-    # /learn classroom (api/learn). Reported, not compared by the drift check.
-    "LEARN_EVENTS": "learn_events_configured",
-    "LEARN_TOKEN_SECRET": "learn_token_configured",
-    "LEARN_GATEWAY_KEY": "learn_gateway_configured",
 }
 
 
