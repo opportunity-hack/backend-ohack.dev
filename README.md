@@ -107,3 +107,8 @@ gcloud auth application-default login
 export FIRESTORE_EMULATOR_HOST="localhost:8080"
 export GCLOUD_PROJECT="any-valid-name"
 ```
+
+## Classroom (`/api/learn`)
+
+The passcode-gated classroom behind `ohack.dev/learn`: classes, passcodes and the AI key are set up on
+`/admin/learn` (no Fly secrets). How it works, the kill switch and what is stored are in [`api/learn/README.md`](api/learn/README.md).
