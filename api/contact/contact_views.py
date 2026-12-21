@@ -11,6 +11,24 @@ from api.contact.contact_service import (
 logger = get_logger(__name__)
 bp = Blueprint('contact', __name__, url_prefix='/api')
 
+# Inquiry types the contact page offers, plus volunteer letters and
+# legacy values already in Firestore. Anything else is stored as
+# "other" rather than rejected, so a frontend change can never lose a
+# real submission; add new types here when the form grows one.
+KNOWN_INQUIRY_TYPES = frozenset({
+    'general', 'claim_reward', 'hackathon', 'mentor', 'judge', 'sponsor',
+    'recruit', 'nonprofit', 'technical', 'other', 'volunteer_letter',
+    'prize', 'volunteer', 'media',
+})
+
+# Generous caps: a long judge bio and a machine-built volunteer letter
+# (fields plus an encoded share URL) fit easily. These only stop abuse
+# payloads, they are not form validation.
+MAX_FIELD_LENGTHS = {
+    'firstName': 200, 'lastName': 200, 'email': 254,
+    'organization': 300, 'message': 20000,
+}
+
 @bp.route("/contact", methods=["POST"])
 def handle_contact_form():
     """
@@ -32,41 +50,69 @@ def handle_contact_form():
         JSON response with submission result
     """
     try:
-        # Get client IP for rate limiting
-        ip_address = request.remote_addr
-        
-        # Parse request data
-        data = request.get_json()
-        if not data:
-            logger.warning("Empty request body")
+        # Behind Fly's proxy remote_addr is the proxy; Fly sets the real
+        # client in Fly-Client-IP (same pattern as api/learn). Raw
+        # X-Forwarded-For is client-controlled, so it is not trusted.
+        ip_address = request.headers.get("Fly-Client-IP") or request.remote_addr
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not data:
+            logger.warning("Empty or non-object request body")
             return jsonify({"success": False, "error": "Empty request body"}), 400
-        
-        # Extract fields with validation
-        first_name = data.get('firstName')
-        last_name = data.get('lastName')
-        email = data.get('email')
-        organization = data.get('organization', '')
+
+        # Text fields must be strings within generous caps. Email is
+        # deliberately not strictly validated: the form checks it, and a
+        # strict server regex risks rejecting a real sponsor address.
+        fields = {}
+        for name, cap in MAX_FIELD_LENGTHS.items():
+            value = data.get(name, '')
+            if value is None:
+                value = ''
+            if not isinstance(value, str):
+                return jsonify({"success": False,
+                                "error": f"{name} must be text"}), 400
+            if len(value) > cap:
+                return jsonify({"success": False,
+                                "error": f"{name} is too long"}), 400
+            fields[name] = value
+
+        first_name = fields['firstName']
+        last_name = fields['lastName']
+        email = fields['email']
+        organization = fields['organization']
+        message = fields['message']
+        receive_updates = data.get('receiveUpdates') is True
+        recaptcha_token = data.get('recaptchaToken')
+
         inquiry_type = data.get('inquiryType', '')
-        message = data.get('message', '')
-        receive_updates = data.get('receiveUpdates', False)
-        recaptcha_token = data.get('recaptchaToken')        
-        
-        # Validate required fields
+        inquiry_type = inquiry_type.strip().lower() if isinstance(inquiry_type, str) else ''
+        if inquiry_type not in KNOWN_INQUIRY_TYPES:
+            inquiry_type = 'other'
+
+        # Optional spam signals from newer clients. Missing or malformed
+        # values are simply no signal, never an error: volunteer letters
+        # and older clients send neither field.
+        honeypot = data.get('ohx_ref_2')
+        if not isinstance(honeypot, str):
+            honeypot = None
+        form_elapsed_ms = data.get('formElapsedMs')
+        if not isinstance(form_elapsed_ms, (int, float)) or isinstance(form_elapsed_ms, bool):
+            form_elapsed_ms = None
+
         if not first_name or not last_name or not email or not message:
             logger.warning("Missing required fields in contact form")
             return jsonify({
                 "success": False,
                 "error": "Missing required fields (firstName, lastName, email, message)"
             }), 400
-            
-        if not recaptcha_token:
+
+        if not recaptcha_token or not isinstance(recaptcha_token, str):
             logger.warning("Missing reCAPTCHA token")
             return jsonify({
                 "success": False,
                 "error": "Missing reCAPTCHA token"
             }), 400
-            
-        # Process contact form submission
+
         result = submit_contact_form(
             ip_address=ip_address,
             first_name=first_name,
@@ -76,9 +122,11 @@ def handle_contact_form():
             inquiry_type=inquiry_type,
             message=message,
             receive_updates=receive_updates,
-            recaptcha_token=recaptcha_token
+            recaptcha_token=recaptcha_token,
+            honeypot=honeypot,
+            form_elapsed_ms=form_elapsed_ms
         )
-        
+
         if result.get('success', False):
             return jsonify(result), 201
         

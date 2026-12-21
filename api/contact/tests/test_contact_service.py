@@ -1,6 +1,18 @@
-import pytest
+import os
 from unittest.mock import patch, MagicMock
+
+os.environ.setdefault("ENVIRONMENT", "test")
+
+import pytest
+
 from api.contact.contact_service import verify_recaptcha, send_confirmation_email, send_slack_notification
+
+
+@pytest.fixture(autouse=True)
+def recaptcha_secret(monkeypatch):
+    # Without a secret verify_recaptcha fails open and never calls
+    # Google, which is why this directory was excluded from CI.
+    monkeypatch.setenv("GOOGLE_CAPTCHA_SECRET_KEY", "test-secret")
 
 class TestContactService:
     """Test cases for the contact service module."""
@@ -36,15 +48,18 @@ class TestContactService:
         mock_post.assert_called_once()
     
     @patch('api.contact.contact_service.resend.Emails.send')
-    @patch('api.contact.contact_service.os.environ.get')
-    def test_send_confirmation_email_success(self, mock_env_get, mock_send):
+    def test_send_confirmation_email_success(self, mock_send, monkeypatch):
         """Test successful email sending."""
-        # Setup
-        mock_env_get.return_value = "test-api-key"
+        monkeypatch.setenv("RESEND_WELCOME_EMAIL_KEY", "test-api-key")
         mock_send.return_value = {"id": "test-email-id"}
-        
-        # Execute
-        result = send_confirmation_email("John", "Doe", "john@example.com")
+
+        # send_confirmation_email takes the stored submission dict.
+        result = send_confirmation_email({
+            "id": "test-id", "firstName": "John", "lastName": "Doe",
+            "email": "john@example.com", "organization": "Test Org",
+            "inquiryType": "hackathon", "message": "Hello",
+            "timestamp": "2026-12-21T00:00:00", "receiveUpdates": True,
+        })
         
         # Assert
         assert result is True
