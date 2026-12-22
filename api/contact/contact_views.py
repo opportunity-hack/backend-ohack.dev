@@ -29,10 +29,26 @@ MAX_FIELD_LENGTHS = {
     'organization': 300, 'message': 20000,
 }
 
+
+def _signed_in_identity():
+    """(PropelAuth user id, verified email) of the sender, from the token.
+
+    The email lives on the wrapped token user (`auth_user.user.email`):
+    propelauth_flask copies `user_id` onto `auth_user` but not `email`, so
+    `getattr(auth_user, "email", None)` is always None in production.
+    """
+    token_user = getattr(auth_user, "user", None) or auth_user
+    return auth_user.user_id, getattr(token_user, "email", None)
+
+
 @bp.route("/contact", methods=["POST"])
+@auth.require_user
 def handle_contact_form():
     """
-    API endpoint to handle contact form submissions.
+    API endpoint to handle contact form submissions. Requires a signed-in
+    user (401 otherwise). The sender's PropelAuth id and email are stored
+    from the verified token; the `email` in the body is only where they
+    want the reply, and may differ from their login.
     
     Expected JSON payload:
     {
@@ -113,6 +129,8 @@ def handle_contact_form():
                 "error": "Missing reCAPTCHA token"
             }), 400
 
+        auth_user_id, auth_email = _signed_in_identity()
+
         result = submit_contact_form(
             ip_address=ip_address,
             first_name=first_name,
@@ -124,7 +142,9 @@ def handle_contact_form():
             receive_updates=receive_updates,
             recaptcha_token=recaptcha_token,
             honeypot=honeypot,
-            form_elapsed_ms=form_elapsed_ms
+            form_elapsed_ms=form_elapsed_ms,
+            auth_user_id=auth_user_id,
+            auth_email=auth_email
         )
 
         if result.get('success', False):

@@ -27,7 +27,9 @@ def submit_contact_form(
     receive_updates: bool,
     recaptcha_token: str,
     honeypot: Optional[str] = None,
-    form_elapsed_ms: Optional[float] = None
+    form_elapsed_ms: Optional[float] = None,
+    auth_user_id: Optional[str] = None,
+    auth_email: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Process a contact form submission
@@ -44,6 +46,11 @@ def submit_contact_form(
         recaptcha_token: Google reCAPTCHA token
         honeypot: Value of the hidden honeypot field, if the client sent one
         form_elapsed_ms: Milliseconds from form render to submit, if sent
+        auth_user_id: PropelAuth id of the signed-in sender, from the token
+        auth_email: Email of that login. Stored for the admin only: replies
+            go to `email`, and the two differing is not a spam signal
+            (people sign in with a personal account and ask for replies
+            at work)
 
     Spam handling: every submission is stored. Clear spam is quarantined
     (status "spam", no Slack, no email) and the caller still gets the
@@ -90,7 +97,9 @@ def submit_contact_form(
         'status': status,
         'spamScore': spam['score'],
         'spamReasons': spam['reasons'],
-        'recaptchaScore': recaptcha['score']
+        'recaptchaScore': recaptcha['score'],
+        'authUserId': auth_user_id,
+        'authEmail': auth_email
     }
     
     # Save to database

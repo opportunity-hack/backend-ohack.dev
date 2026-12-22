@@ -110,6 +110,7 @@ Backend runs on Python 3.9. `def foo() -> X | None:` raises `TypeError` at *impo
 
 - `user.org_id_to_org_member_info` — dict of `{org_id: OrgMemberInfo}`. **NOT** `org_id_to_org_info` (which silently returns `None` from `getattr`, leaving every admin check returning `False`).
 - Each `OrgMemberInfo` is an *object*, not a dict. Use `.user_permissions` (attribute) or `.user_has_permission(perm)` (method). `org_info.get("user_permissions")` always returns `None`.
+- **The email is on `auth_user.user.email`, not `auth_user.email`** (Dec 2026, checked against propelauth_flask 4.2.9 and 4.6.0): the wrapper copies `user_id` but no email/name, so `getattr(auth_user, "email", None)` is silently `None`. The shared test stub's fake user DOES have a top-level `email`, so tests hide this — use the real shape (`api/contact/tests/test_contact_views.py::TOKEN_USER`).
 
 Pattern for "is this user a global admin":
 ```python
@@ -229,6 +230,9 @@ Powers the `/admin/communication?tab=email` Broadcast mode + the personalized bu
 - **`userlist()` in `common/utils/slack.py` is now redis-cached** (`slack:userlist`, TTL 600s, decorator ABOVE the RateLimiter so cache hits skip the blocking limiter) — one crawl serves every `active_days` filter; `clear_slack_cache()` clears the new prefix too. All userlist consumers now see up-to-10-min-stale member data (fine — the "activity" field only changes on profile updates).
 
 The frontend `/hack/<event_id>` page's "Team Members:" list is `teams.users[]` (DocumentReferences). The bug pattern that motivated this: a team's `users[]` only contains the user who created the team on ohack.dev; everyone else registered via Devpost/JotForm and was never linked. Use `audit` first to confirm, then `import ... --csv-type roster` (or `projects` for old Devpost exports) to backfill.
+
+## Contact form (`api/contact/`, `contact_submissions` collection, Dec 2026)
+`POST /api/contact` is `@auth.require_user` — anonymous callers get 401 before anything is stored, scored or sent. Two frontend callers, both signed in: `/contact` (page public, form area login-gated) and `/hack/<event>/letters`. The doc stores the verified login as `authUserId`/`authEmail` (from the token, never the body); the typed `email` stays the reply address, and the two differing is NOT a spam signal (personal login, work reply address). Scoring/quarantine rules live in `spam_scoring.py` (`spam` = stored, no Slack or email, identical 201; `suspect` = flagged Slack, no email; honeypot `ohx_ref_2` + `formElapsedMs` are optional signals). The admin list returns whole docs, so new fields need no projection change. Tests: `api/contact/tests/` (no auth, Slack or reCAPTCHA env needed; not in the CI list yet).
 
 ## Event Feedback Surveys (`surveys` collection)
 Post-event / live-event feedback, stored in a NEW `surveys` collection — deliberately distinct from the peer-to-peer `feedback` collection. Blueprint `api/surveys/surveys_views.py` + `services` in `api/surveys/surveys_service.py`. Routes (`/api/surveys/<event_id>/...`):

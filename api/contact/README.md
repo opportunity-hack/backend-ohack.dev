@@ -8,7 +8,12 @@
 ### Submit Contact Form
 **POST** `/api/contact`
 
-Submit a contact form with reCAPTCHA validation and rate limiting.
+Submit a contact form. Requires a signed-in user, plus reCAPTCHA validation and rate limiting.
+
+#### Headers
+- `Authorization: Bearer <PropelAuth access token>` (required)
+
+The sender's login is stored on the submission as `authUserId` and `authEmail`, read from the verified token. Values with those names in the body are ignored. `email` in the body is where the reply goes and may be a different address.
 
 #### Request Body (JSON)
 ```json
@@ -46,6 +51,9 @@ Submit a contact form with reCAPTCHA validation and rate limiting.
 **Status Code**: 201
 
 #### Error Responses
+
+**Not Signed In** (missing, invalid or expired token). Nothing is stored or sent.
+**Status Code**: 401
 
 **Missing Required Fields**
 ```json
