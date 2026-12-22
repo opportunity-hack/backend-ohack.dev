@@ -111,6 +111,22 @@ class TestCollectContacts:
         assert set(contacts) == {"recruiter@corp.com"}
         assert stats["per_source"]["contact:all:opted-in"] == 1
 
+    def test_contact_spam_and_suspect_never_reach_audiences(self, db):
+        for status, email in [("spam", "vendor@example.com"),
+                              ("suspect", "maybe@example.com"),
+                              ("new", "judge@example.com")]:
+            db.collection("contact_submissions").add({
+                "email": email, "firstName": "Test", "lastName": "Person",
+                "inquiryType": "general", "receiveUpdates": True,
+                "status": status,
+            })
+        contacts, _ = svc.collect_contacts([
+            {"type": "contact_submissions", "updates_opt_in_only": True},
+        ])
+        assert "vendor@example.com" not in contacts
+        assert "maybe@example.com" not in contacts
+        assert "judge@example.com" in contacts
+
     def test_contact_submissions_bad_inquiry_types_shape(self, db):
         with pytest.raises(ValueError):
             svc.collect_contacts([

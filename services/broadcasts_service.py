@@ -222,12 +222,18 @@ def load_contact_submissions(inquiry_types: Optional[List[str]] = None,
 
     inquiry_types: keep only these `inquiryType` values (case-insensitive);
     empty/None = all. updates_opt_in_only: keep only submitters who checked
-    the form's `receiveUpdates` box."""
+    the form's `receiveUpdates` box.
+
+    Quarantined spam and flagged suspect submissions are always
+    excluded: a vendor who checked the updates box must not land in a
+    Resend audience."""
     wanted = {t.strip().lower() for t in (inquiry_types or []) if t and t.strip()}
     db = get_db()
     out: Dict[str, dict] = {}
     for doc in db.collection("contact_submissions").stream():
         d = doc.to_dict() or {}
+        if str(d.get("status") or "").strip().lower() in ("spam", "suspect"):
+            continue
         if wanted and (d.get("inquiryType") or "").strip().lower() not in wanted:
             continue
         if updates_opt_in_only and not d.get("receiveUpdates"):
